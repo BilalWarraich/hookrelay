@@ -1,0 +1,60 @@
+# Full local stack: Postgres, API, two workers, a flaky demo receiver,
+# Prometheus and Grafana (http://localhost:3001, anonymous viewer).
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: hookrelay
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 20
+
+  api:
+    build: { context: ., target: runtime }
+    environment: &env
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/hookrelay
+      ADMIN_TOKEN: dev-admin-token-change-me
+      # The demo receiver lives on the compose network, which is private
+      # address space. Never set these two in production.
+      ALLOW_PRIVATE_TARGETS: "true"
+      ALLOW_INSECURE_URLS: "true"
+      BACKOFF_BASE_MS: "1000"
+      LOG_LEVEL: info
+    ports: ["3000:3000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  worker:
+    build: { context: ., target: runtime }
+    command: ["node", "dist/main-worker.js"]
+    environment: *env
+    deploy:
+      replicas: 2
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  receiver:
+    build: { context: ., target: receiver }
+    environment:
+      FAIL_RATE: ${FAIL_RATE:-0.25}
+      PORT: "4000"
+    ports: ["4000:4000"]
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3001:3000"]

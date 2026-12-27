@@ -1,0 +1,38 @@
+{
+  "name": "hookrelay",
+  "version": "0.1.0",
+  "description": "Multi-tenant webhook delivery service: Postgres-backed queue, retries with jitter, circuit breakers, signed payloads, row-level security",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "start:api": "node dist/main-api.js",
+    "start:worker": "node dist/main-worker.js",
+    "dev:api": "tsx watch src/main-api.ts",
+    "dev:worker": "tsx watch src/main-worker.ts",
+    "test": "vitest run",
+    "test:unit": "vitest run test/unit",
+    "test:integration": "vitest run test/integration",
+    "bench": "tsx bench/throughput.ts"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "fastify": "^5.12.10",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "prom-client": "^15.1.3",
+    "undici": "^8.14.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}

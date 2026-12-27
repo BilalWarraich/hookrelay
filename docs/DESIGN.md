@@ -1,0 +1,152 @@
+# hookrelay design notes
+
+Why hookrelay is built the way it is: the failure modes I designed for, the
+trade-offs I took, and what I would change at larger scale. The README covers
+what it does and how to run it; this file covers why.
+
+## Postgres as the queue
+
+The event, its deliveries and the idempotency record have to commit atomically.
+With Redis/BullMQ or Kafka in the middle, getting that guarantee means the outbox
+pattern: write to an outbox table in the same transaction, then relay it to the
+broker. At that point the outbox already is a queue in Postgres, so I made it the
+queue.
+
+- `FOR UPDATE SKIP LOCKED` gives competing consumers without lock contention.
+- One fewer system to run, back up, secure and debug during an incident.
+- When it stops being enough (see "Scaling" below), the outbox shape keeps a move of
+  the hot path to Kafka a contained change.
+
+## Claiming work without double sends
+
+Claiming is a single statement: `UPDATE … FROM (SELECT … FOR UPDATE SKIP LOCKED)`.
+There is no gap between choosing a row and marking it taken, so two workers can
+never pick the same delivery. The integration suite runs four workers against 300
+deliveries and asserts 300 distinct requests.
+
+## Worker crashes: leases and fencing tokens
+
+1. A claim sets `status = 'delivering'`, `lease_expires_at = now() + 60s` and a fresh
+   `lease_token`, and counts the attempt.
+2. If the worker dies, the row stays `delivering` until the lease passes.
+3. Every claim also selects `delivering` rows whose lease expired, and stamps a new
+   token on them.
+4. If the original worker was only paused and comes back, its completion is
+   `UPDATE … WHERE id = $1 AND lease_token = $old`. That matches nothing, the
+   transaction rolls back, and a `stale_lease` metric is counted.
+
+See `CLAIM_SQL` and `complete()` in `src/worker/worker.ts`, and the "reclaims a
+delivery whose worker died" test in `test/integration/reliability.test.ts`.
+
+This is at-least-once delivery: a receiver can see the same message twice, which is
+why `webhook-id` is stable across retries. Exactly-once delivery over HTTP to a
+system you don't control isn't achievable; exactly-once processing is the
+receiver's job, using that id.
+
+The attempt counter is spent at claim time, not at completion. A poison message
+that crashes the worker would never reach completion and would be reclaimed
+forever; counting on claim bounds it by `MAX_ATTEMPTS`.
+
+## Tenant isolation
+
+Defence in depth:
+
+1. Application code always scopes by tenant.
+2. Postgres row-level security: `withTenant()` in `src/db/pool.ts` runs
+   `SET LOCAL ROLE hookrelay_tenant` and sets `app.tenant_id` for the transaction.
+   Policies on every tenant table compare against it, `USING` for reads and
+   `WITH CHECK` for writes.
+3. `SET LOCAL` and `set_config(…, true)` are transaction-scoped, so a pooled
+   connection never carries one tenant's context into the next request. A test
+   checks exactly that.
+
+The worker connects as the table owner and is not subject to RLS, because delivery
+is cross-tenant by nature. The API never does.
+
+If `app.tenant_id` is unset, the policy evaluates
+`NULLIF(current_setting('app.tenant_id', true), '')::uuid` to NULL, and
+`tenant_id = NULL` is never true: the query sees no rows instead of erroring or
+seeing everything. It fails closed.
+
+## API keys and scopes
+
+Keys look like `hr_<id>_<secret>`. Only the SHA-256 of the secret is stored; lookup
+is by id, then a constant-time compare. A plain hash is enough because the secret is
+256 random bits; slow hashes like bcrypt exist for low-entropy human passwords.
+
+Each key carries scopes, with role presets on top. A key can only mint keys with
+scopes it already holds, which closes the obvious privilege-escalation hole
+(`POST /v1/api-keys`, tested).
+
+## Idempotent ingestion
+
+`UNIQUE (tenant_id, idempotency_key)` with `INSERT … ON CONFLICT DO NOTHING
+RETURNING`. If nothing comes back, the key exists and the stored body hash is
+compared: the same body returns the original event with 200, a different body is a
+client bug and gets 409. Under concurrency the second insert waits on the first
+transaction's unique index entry, then sees the conflict; the test fires 20
+identical requests in parallel and gets exactly one 202.
+
+## Retries: full jitter
+
+When a receiver has an outage, thousands of deliveries fail within the same second.
+Plain exponential backoff brings them all back at the same instants. Full jitter,
+`random(0, min(cap, base·2^n))`, spreads them out and does the least total work
+against a contended resource. `Retry-After` is respected but capped, so a receiver
+can't park a delivery forever.
+
+The policy itself, `decide()` in `src/lib/outcome.ts`, is a pure function with no
+I/O or clock, so every branch is unit tested.
+
+## Circuit breaker
+
+State lives on the endpoint row (`consecutive_failures`, `circuit_open_until`), so
+every worker shares it. Only outages count: 5xx, 408, 429 and network errors. A 400
+means the receiver is up and the message was wrong, so it resets the count. While
+the circuit is open the claim query excludes the endpoint, so a dead receiver uses
+no worker capacity and burns no attempts.
+
+Half-open is the subtle part. When the cooldown ends, the endpoint's whole backlog
+is due at once. A conditional `UPDATE endpoints SET circuit_open_until = now() +
+probe WHERE circuit_open_until <= now()` works as a compare-and-set, so exactly one
+delivery probes and the others go back to `pending` without spending an attempt. A
+successful probe releases the backlog immediately; a failed one reopens the circuit
+with a doubled cooldown.
+
+## Security specific to webhooks
+
+- **SSRF.** Customers choose the URL, so without a guard they could make the service
+  call `http://169.254.169.254/` (cloud credentials) or internal admin services.
+  Checking the URL when it's saved isn't enough because of DNS rebinding, so the
+  check also runs in the socket's DNS `lookup`, on the actual address. Node skips
+  `lookup` for IP literals, so those are checked statically. Redirects aren't
+  followed, and IPv4-mapped IPv6 (`::ffff:10.0.0.1`) is unwrapped before checking.
+- **Authenticity.** HMAC-SHA256 over `id.timestamp.body`, per the Standard Webhooks
+  spec, checked against the spec's published test vector.
+- **Replay.** Receivers reject timestamps outside ±5 minutes.
+- **Rotation.** During a grace period both the old and new secrets sign each request
+  (space-separated), so receivers can switch with zero downtime.
+- **Response bodies.** Only the first 1 KB is read and stored.
+
+## Scaling
+
+- **10x:** more workers scale linearly until Postgres write IOPS is the limit. Tune
+  `WORKER_CONCURRENCY`, keep the partial indexes small with retention pruning, and
+  put PgBouncer in transaction mode in front of the API. `LISTEN` needs a session
+  connection, so the worker's listener connects directly.
+- **100x:** partition `deliveries` and `delivery_attempts` by time so pruning is
+  `DROP PARTITION` instead of `DELETE`, shard tenants across databases, or keep
+  Postgres for state and move the ready queue to Kafka keyed by endpoint, which also
+  gives per-endpoint ordering.
+- Per-tenant fairness: concurrency caps or weighted round robin in the claim query.
+
+## Next for production
+
+Encrypt endpoint secrets with a KMS key, add per-tenant ingest rate limits,
+OpenTelemetry tracing across ingest and delivery, a customer-facing portal for
+delivery logs and replays, and alerts on dead-letter growth and circuit openings.
+
+## Defaults
+
+10 attempts, 5 s backoff base with a 1 h cap, breaker opens after 5 outages with a
+30 s cooldown doubling to 30 min, 60 s lease, 10 s request timeout.

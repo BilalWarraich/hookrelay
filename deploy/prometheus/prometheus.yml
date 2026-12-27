@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: hookrelay-api
+    static_configs: [{ targets: ["api:3000"] }]
+  - job_name: hookrelay-worker
+    # Compose DNS returns every replica for the service name.
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9464
