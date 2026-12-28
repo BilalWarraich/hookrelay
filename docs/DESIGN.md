@@ -127,6 +127,8 @@ with a doubled cooldown.
 - **Rotation.** During a grace period both the old and new secrets sign each request
   (space-separated), so receivers can switch with zero downtime.
 - **Response bodies.** Only the first 1 KB is read and stored.
+- **Admin token.** The service refuses to start with `NODE_ENV=production` while the
+  admin token is the development default.
 
 ## Scaling
 

@@ -4,6 +4,7 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
+      # Local-only database password for the demo stack, not a real credential.
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: hookrelay
     ports: ["5432:5432"]
@@ -16,7 +17,10 @@ services:
     build: { context: ., target: runtime }
     environment: &env
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/hookrelay
-      ADMIN_TOKEN: dev-admin-token-change-me
+      # Local demo stack: development mode, so the well-known dev admin token is
+      # accepted. With NODE_ENV=production the service refuses to start on it.
+      NODE_ENV: development
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
       # The demo receiver lives on the compose network, which is private
       # address space. Never set these two in production.
       ALLOW_PRIVATE_TARGETS: "true"

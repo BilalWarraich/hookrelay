@@ -4,13 +4,20 @@ const bool = z
   .enum(['true', 'false', '1', '0'])
   .transform((v) => v === 'true' || v === '1');
 
+/** Only ever accepted outside production. */
+export const DEV_ADMIN_TOKEN = 'dev-admin-token-change-me';
+
 const schema = z.object({
   DATABASE_URL: z.string().url().default('postgres://postgres:postgres@localhost:5432/hookrelay'),
   PORT: z.coerce.number().int().default(3000),
   HOST: z.string().default('0.0.0.0'),
   LOG_LEVEL: z.string().default('info'),
-  /** Bootstrap token for the /admin routes (creating tenants). */
-  ADMIN_TOKEN: z.string().min(16).default('dev-admin-token-change-me'),
+  NODE_ENV: z.string().default('development'),
+  /**
+   * Bootstrap token for the /admin routes (creating tenants). Required in
+   * production; the default exists only so local development works out of the box.
+   */
+  ADMIN_TOKEN: z.string().min(16).default(DEV_ADMIN_TOKEN),
   /** Allow endpoints on loopback/private networks. Only for local dev and tests. */
   ALLOW_PRIVATE_TARGETS: bool.default(false),
   /** Allow http:// endpoint URLs (https is required otherwise). */
@@ -44,6 +51,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
     throw new Error(`Invalid configuration: ${parsed.error.message}`);
   }
   const cfg = { ...parsed.data, ...overrides };
+  if (cfg.NODE_ENV === 'production' && cfg.ADMIN_TOKEN === DEV_ADMIN_TOKEN) {
+    // Fail fast rather than run a production server with a token that is
+    // printed in the README.
+    throw new Error('ADMIN_TOKEN must be set to a unique secret when NODE_ENV=production');
+  }
   if (cfg.LEASE_MS <= cfg.REQUEST_TIMEOUT_MS * 2) {
     // The lease must outlive the slowest possible attempt, or a healthy worker
     // would routinely lose its lease mid-request and the delivery would be sent twice.

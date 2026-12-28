@@ -257,7 +257,7 @@ JSON (pino) with API keys redacted.
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres npm test
 ```
 
-83 tests. Unit tests cover signing (including the spec's test vector), backoff,
+87 tests. Unit tests cover signing (including the spec's test vector), backoff,
 `Retry-After` parsing, the retry decision table, SSRF ranges and key handling.
 Integration tests run against a real Postgres (a fresh database per file) and a
 real local HTTP receiver:
@@ -296,7 +296,7 @@ Environment variables (all optional, defaults in `src/config.ts`):
 | Variable | Default | |
 |---|---|---|
 | `DATABASE_URL` | `postgres://…/hookrelay` | |
-| `ADMIN_TOKEN` | dev value | Bootstrap token for `/admin` |
+| `ADMIN_TOKEN` | dev value | Bootstrap token for `/admin`. Required with `NODE_ENV=production`: the service won't start on the dev default |
 | `WORKER_CONCURRENCY` | 32 | In-flight requests per worker process |
 | `WORKER_POLL_MS` | 1000 | Fallback poll when no NOTIFY arrives |
 | `LEASE_MS` / `REQUEST_TIMEOUT_MS` | 60000 / 10000 | Lease must be > 2× timeout |
