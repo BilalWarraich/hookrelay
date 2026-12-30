@@ -24,6 +24,12 @@ const schema = z.object({
   ALLOW_INSECURE_URLS: bool.default(false),
 
   WORKER_CONCURRENCY: z.coerce.number().int().positive().default(32),
+  /**
+   * Most deliveries one tenant may have in flight across all workers. 0 turns
+   * the cap off. With a cap, claims also interleave tenants round robin, so a
+   * burst from one tenant can't starve the rest.
+   */
+  TENANT_MAX_IN_FLIGHT: z.coerce.number().int().nonnegative().default(0),
   WORKER_POLL_MS: z.coerce.number().int().positive().default(1000),
   WORKER_METRICS_PORT: z.coerce.number().int().default(9464),
   LEASE_MS: z.coerce.number().int().positive().default(60_000),

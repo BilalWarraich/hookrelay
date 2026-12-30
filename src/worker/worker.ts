@@ -27,30 +27,15 @@ interface Claimed {
   consecutive_failures: number;
 }
 
-/**
- * Claim up to `limit` due deliveries. One statement does it all:
- *   - picks pending deliveries whose next_attempt_at has passed, plus
- *     "delivering" ones whose lease expired (their worker died);
- *   - skips endpoints that are disabled or whose circuit is open;
- *   - FOR UPDATE ... SKIP LOCKED, so concurrent workers never block on or
- *     double-claim the same rows;
- *   - stamps a fresh lease_token (a fencing token) on each row.
- */
-const CLAIM_SQL = `
-WITH due AS (
-  SELECT d.id
-  FROM deliveries d
-  JOIN endpoints e ON e.id = d.endpoint_id
-  WHERE e.enabled
-    AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now())
-    AND (
-      (d.status = 'pending' AND d.next_attempt_at <= now())
-      OR (d.status = 'delivering' AND d.lease_expires_at <= now())
-    )
-  ORDER BY d.next_attempt_at
-  LIMIT $1
-  FOR UPDATE OF d SKIP LOCKED
-)
+const DUE_FILTER = `
+  e.enabled
+  AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now())
+  AND (
+    (d.status = 'pending' AND d.next_attempt_at <= now())
+    OR (d.status = 'delivering' AND d.lease_expires_at <= now())
+  )`;
+
+const CLAIM_UPDATE = `
 UPDATE deliveries d
 SET status = 'delivering',
     attempts = d.attempts + 1,
@@ -64,6 +49,60 @@ RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempts, d.lease_toke
           e.url, e.secret, e.previous_secret,
           COALESCE(e.previous_secret_expires_at > now(), false) AS previous_valid,
           e.consecutive_failures`;
+
+/**
+ * Claim up to $1 due deliveries. One statement does it all:
+ *   - picks pending deliveries whose next_attempt_at has passed, plus
+ *     "delivering" ones whose lease expired (their worker died);
+ *   - skips endpoints that are disabled or whose circuit is open;
+ *   - FOR UPDATE ... SKIP LOCKED, so concurrent workers never block on or
+ *     double-claim the same rows;
+ *   - stamps a fresh lease_token (a fencing token) on each row.
+ */
+const CLAIM_SQL = `
+WITH due AS (
+  SELECT d.id
+  FROM deliveries d
+  JOIN endpoints e ON e.id = d.endpoint_id
+  WHERE ${DUE_FILTER}
+  ORDER BY d.next_attempt_at
+  LIMIT $1
+  FOR UPDATE OF d SKIP LOCKED
+)${CLAIM_UPDATE}`;
+
+/**
+ * The fair variant, used when TENANT_MAX_IN_FLIGHT ($3) is set. Due work is
+ * ranked within each tenant, each tenant gets at most its cap minus what it
+ * already has in flight, and the batch is filled round robin by rank (every
+ * tenant's oldest, then every tenant's second oldest, ...). The cap is soft:
+ * two workers claiming at the same instant can each see the same in-flight
+ * count, so a tenant can briefly exceed it by up to one batch per worker.
+ */
+const FAIR_CLAIM_SQL = `
+WITH busy AS (
+  SELECT tenant_id, count(*) AS n
+  FROM deliveries
+  WHERE status = 'delivering' AND lease_expires_at > now()
+  GROUP BY tenant_id
+),
+ranked AS (
+  SELECT d.id, d.next_attempt_at,
+         row_number() OVER (PARTITION BY d.tenant_id ORDER BY d.next_attempt_at) AS rn,
+         $3 - COALESCE(b.n, 0) AS room
+  FROM deliveries d
+  JOIN endpoints e ON e.id = d.endpoint_id
+  LEFT JOIN busy b ON b.tenant_id = d.tenant_id
+  WHERE ${DUE_FILTER}
+),
+due AS (
+  SELECT d.id
+  FROM deliveries d
+  JOIN ranked r ON r.id = d.id
+  WHERE r.rn <= r.room
+  ORDER BY r.rn, r.next_attempt_at
+  LIMIT $1
+  FOR UPDATE OF d SKIP LOCKED
+)${CLAIM_UPDATE}`;
 
 export interface WorkerDeps {
   pool: pg.Pool;
@@ -115,7 +154,11 @@ export class Worker {
 
   async claim(limit: number): Promise<Claimed[]> {
     if (limit <= 0) return [];
-    const res = await this.pool.query<Claimed>(CLAIM_SQL, [limit, this.cfg.LEASE_MS]);
+    const cap = this.cfg.TENANT_MAX_IN_FLIGHT;
+    const res =
+      cap > 0
+        ? await this.pool.query<Claimed>(FAIR_CLAIM_SQL, [limit, this.cfg.LEASE_MS, cap])
+        : await this.pool.query<Claimed>(CLAIM_SQL, [limit, this.cfg.LEASE_MS]);
     return res.rows;
   }
 
