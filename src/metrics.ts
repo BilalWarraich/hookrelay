@@ -10,6 +10,12 @@ export class Metrics {
     registers: [this.registry],
   });
 
+  readonly rateLimited = new client.Counter({
+    name: 'hookrelay_events_rate_limited_total',
+    help: 'Event ingest requests refused by the per-tenant rate limit',
+    registers: [this.registry],
+  });
+
   readonly deliveriesFannedOut = new client.Counter({
     name: 'hookrelay_deliveries_created_total',
     help: 'Deliveries created by event fan-out',

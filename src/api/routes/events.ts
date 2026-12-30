@@ -6,6 +6,7 @@ import { requireScope } from '../auth.js';
 import { HttpError, notFound } from '../errors.js';
 import { withTenant } from '../../db/pool.js';
 import { WAKE_CHANNEL } from '../../worker/worker.js';
+import { takeToken } from '../ratelimit.js';
 
 const CreateEvent = z.object({
   type: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/),
@@ -22,6 +23,20 @@ export async function eventRoutes(app: FastifyInstance, deps: AppDeps) {
    */
   app.post('/events', async (req, reply) => {
     const auth = requireScope(req, 'events:write');
+    const { RATE_LIMIT_PER_SEC: rate, RATE_LIMIT_BURST: burst } = deps.config;
+    if (rate > 0) {
+      const rl = await takeToken(deps.pool, auth.tenantId, rate, burst);
+      reply.header('ratelimit-limit', rl.limit);
+      reply.header('ratelimit-remaining', rl.remaining);
+      reply.header('ratelimit-reset', rl.resetSec);
+      if (!rl.allowed) {
+        deps.metrics.rateLimited.inc();
+        return reply
+          .status(429)
+          .header('retry-after', rl.retryAfterSec)
+          .send({ error: { code: 'rate_limited', message: `rate limit is ${rate} events/s with a burst of ${burst}` } });
+      }
+    }
     const body = CreateEvent.parse(req.body);
     const rawKey = req.headers['idempotency-key'];
     const key = rawKey === undefined ? null : IdempotencyKey.parse(Array.isArray(rawKey) ? rawKey[0] : rawKey);
