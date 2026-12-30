@@ -47,6 +47,11 @@ const schema = z.object({
   CIRCUIT_PROBE_MS: z.coerce.number().int().positive().default(30_000),
 
   RETENTION_DAYS: z.coerce.number().int().positive().default(30),
+
+  /** Per-tenant event ingest rate (events per second). 0 turns limiting off. */
+  RATE_LIMIT_PER_SEC: z.coerce.number().nonnegative().default(0),
+  /** Bucket size: how many events a tenant may send at once after being idle. */
+  RATE_LIMIT_BURST: z.coerce.number().int().positive().default(100),
 });
 
 export type Config = z.infer<typeof schema>;
