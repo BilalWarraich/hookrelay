@@ -132,6 +132,20 @@ in-flight count, so a tenant can go over by one batch per worker for a moment.
 That is acceptable for fairness, which is about not starving anyone, not about an
 exact quota.
 
+## Per-tenant ingest rate limiting
+
+`POST /v1/events` can be limited per tenant with a token bucket
+(`RATE_LIMIT_PER_SEC`, `RATE_LIMIT_BURST`). The bucket is a row in
+`tenant_rate_limits`, and one upsert does the whole job: it tops the bucket up by
+the elapsed time multiplied by the rate, caps it at the burst size, and takes a token
+only if one is there (`ON CONFLICT … DO UPDATE … WHERE tokens >= 1`). If no row
+comes back, the request gets 429 with `Retry-After` and `RateLimit-*` headers.
+
+Keeping it in Postgres means the limit is exact across any number of API replicas
+without adding Redis, and it uses the database clock like everything else. The
+cost is that one tenant's requests serialize on that tenant's row, which a test
+with 20 concurrent requests relies on (exactly 5 get through with a burst of 5).
+
 ## Security specific to webhooks
 
 - **SSRF.** Customers choose the URL, so without a guard they could make the service

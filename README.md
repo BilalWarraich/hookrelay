@@ -142,7 +142,7 @@ All `/v1` routes take `Authorization: Bearer hr_<id>_<secret>`.
 | `GET` `PATCH` `DELETE` | `/v1/endpoints[/:id]` | `endpoints:*` | `PATCH {enabled:true}` also resets the breaker |
 | `POST` | `/v1/endpoints/:id/rotate-secret` | `endpoints:write` | New secret; the old one keeps signing for `grace_hours` |
 | `POST` | `/v1/endpoints/:id/recover` | `deliveries:write` | Requeue all dead deliveries `since` a time |
-| `POST` | `/v1/events` | `events:write` | Ingest; `Idempotency-Key` header supported |
+| `POST` | `/v1/events` | `events:write` | Ingest; `Idempotency-Key` header supported; per-tenant rate limit when enabled |
 | `GET` | `/v1/events/:id` | `events:read` | Event with its deliveries |
 | `GET` | `/v1/deliveries` | `deliveries:read` | Filter by `status`, `endpoint_id`, `event_id`; keyset `cursor` pagination |
 | `GET` | `/v1/deliveries/:id` | `deliveries:read` | Delivery with its full attempt log |
@@ -248,7 +248,7 @@ worker machines cannot make a delivery fire early or a lease look expired.
 Prometheus metrics from the API (`/metrics`) and each worker (`:9464/metrics`):
 attempts by outcome, attempt latency, ingest-to-success latency, queue depth by
 status, circuit openings, deferred deliveries, stale-lease completions, in-flight
-count. The provisioned Grafana dashboard plots all of them. Logs are structured
+count, rate-limited requests. The provisioned Grafana dashboard plots all of them. Logs are structured
 JSON (pino) with API keys redacted.
 
 ## Tests
@@ -257,7 +257,7 @@ JSON (pino) with API keys redacted.
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres npm test
 ```
 
-92 tests. Unit tests cover signing (including the spec's test vector), backoff,
+98 tests. Unit tests cover signing (including the spec's test vector), backoff,
 `Retry-After` parsing, the retry decision table, SSRF ranges and key handling.
 Integration tests run against a real Postgres (a fresh database per file) and a
 real local HTTP receiver:
@@ -271,6 +271,7 @@ real local HTTP receiver:
 - **a "crashed" worker's lease is reclaimed and its late result is fenced off**
 - LISTEN/NOTIFY wake-up, RLS read and write isolation, no setting leaks across pooled connections
 - RBAC scopes, no privilege escalation when minting keys, revocation, 20 concurrent idempotent requests
+- rate limiting: burst then 429 with `Retry-After`, refill capped at the burst, tenants independent, exact under 20 concurrent requests
 
 CI runs typecheck, build, the test suite against Postgres 16, a benchmark smoke
 run, and a full `docker compose` end-to-end test (`scripts/smoke.sh`).
@@ -308,6 +309,7 @@ Environment variables (all optional, defaults in `src/config.ts`):
 | `CIRCUIT_COOLDOWN_BASE_MS` / `_CAP_MS` | 30 s / 30 min | Doubles on each failed probe |
 | `ALLOW_PRIVATE_TARGETS` / `ALLOW_INSECURE_URLS` | false | Local development only |
 | `RETENTION_DAYS` | 30 | Settled events are pruned after this |
+| `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST` | 0 (off) / 100 | Per-tenant token bucket on `POST /v1/events`; 429 with `Retry-After` and `RateLimit-*` headers |
 
 ## Limits, honestly
 
@@ -328,8 +330,10 @@ Environment variables (all optional, defaults in `src/config.ts`):
 - **At-least-once, not exactly-once.** A worker that loses its lease mid-request
   may have already delivered; the receiver sees the message twice (the test asserts
   this). That is why `webhook-id` is stable.
-- **No ingest rate limiting** per tenant yet; in production that would sit in front
-  (API gateway) or as a token bucket in Redis.
+- **Rate limiting serializes each tenant's ingest on one row.** The token bucket
+  lives in Postgres so it is exact across API replicas, but every event from a
+  tenant updates that tenant's bucket row. That is fine for thousands of events per
+  second per tenant; beyond that I would move the bucket to Redis or shard it.
 - **The queue-depth gauge uses `count(*)`**, which is fine at this scale but would
   become an estimate (`pg_class.reltuples` or a counter table) at large scale.
 - **Endpoint secrets are stored in plaintext columns.** They have to be (HMAC needs
