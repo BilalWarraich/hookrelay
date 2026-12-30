@@ -6,6 +6,7 @@ import { Dispatcher } from '../dispatcher.js';
 import { backoffMs } from '../lib/backoff.js';
 import { decide, isEndpointFailure, type AttemptResult, type Decision, type RetryPolicy } from '../lib/outcome.js';
 import { signHeaders } from '../lib/signing.js';
+import { parseKeys, SecretBox } from '../lib/secretbox.js';
 import { tx } from '../db/pool.js';
 
 export const WAKE_CHANNEL = 'hookrelay_wake';
@@ -121,6 +122,7 @@ export class Worker {
   private readonly log: Logger;
   private readonly dispatcher: Dispatcher;
   private readonly policy: RetryPolicy;
+  private readonly box: SecretBox;
   private readonly inFlight = new Set<Promise<void>>();
   private running = false;
   private wakeUp: (() => void) | null = null;
@@ -137,6 +139,7 @@ export class Worker {
     this.dispatcher =
       deps.dispatcher ??
       new Dispatcher({ timeoutMs: this.cfg.REQUEST_TIMEOUT_MS, allowPrivate: this.cfg.ALLOW_PRIVATE_TARGETS });
+    this.box = new SecretBox(parseKeys(this.cfg.SECRETS_KEYS));
     const rand = deps.rand ?? Math.random;
     this.policy = {
       maxAttempts: this.cfg.MAX_ATTEMPTS,
@@ -293,7 +296,25 @@ export class Worker {
       const body = `{"type":${JSON.stringify(row.event_type)},"timestamp":${JSON.stringify(
         row.event_created_at.toISOString(),
       )},"data":${row.payload}}`;
-      const secrets = row.previous_secret && row.previous_valid ? [row.secret, row.previous_secret] : [row.secret];
+
+      let secrets: string[];
+      try {
+        secrets = [this.box.decrypt(row.secret, row.tenant_id)];
+        if (row.previous_secret && row.previous_valid) {
+          secrets.push(this.box.decrypt(row.previous_secret, row.tenant_id));
+        }
+      } catch (err) {
+        // A missing or wrong key is an operator problem, not the receiver's.
+        // Record it as a failed attempt so the delivery still retries and,
+        // if it never gets fixed, ends up dead instead of looping forever.
+        const result: AttemptResult = { kind: 'error', message: `cannot decrypt endpoint secret: ${(err as Error).message}` };
+        const decision = decide(result, row.attempts, this.policy);
+        if (await this.complete(row, result, decision, new Date(), 0, undefined, false)) {
+          this.metrics.attempts.inc({ outcome: decision.action === 'dead' ? 'dead' : 'retry' });
+        }
+        this.log.error({ delivery: row.id, err }, 'cannot decrypt endpoint secret');
+        return;
+      }
       const headers = signHeaders(secrets, `msg_${row.event_id}`, Math.floor(Date.now() / 1000), body);
 
       const startedAt = new Date();
@@ -345,6 +366,7 @@ export class Worker {
     startedAt: Date,
     durationMs: number,
     snippet: string | undefined,
+    countTowardsEndpoint = true,
   ): Promise<boolean> {
     const statusCode = result.kind === 'response' ? result.status : null;
     const error =
@@ -384,7 +406,9 @@ export class Worker {
         [row.tenant_id, row.id, row.attempts, startedAt, durationMs, statusCode, error, snippet ?? null],
       );
 
-      if (decision.action === 'disable_endpoint') {
+      if (!countTowardsEndpoint) {
+        // The failure was ours (e.g. a missing key): leave the breaker alone.
+      } else if (decision.action === 'disable_endpoint') {
         await c.query(
           `UPDATE endpoints SET enabled = false, disabled_reason = $2, updated_at = now() WHERE id = $1`,
           [row.endpoint_id, decision.reason],

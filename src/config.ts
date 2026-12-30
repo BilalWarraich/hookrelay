@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseKeys } from './lib/secretbox.js';
 
 const bool = z
   .enum(['true', 'false', '1', '0'])
@@ -48,6 +49,13 @@ const schema = z.object({
 
   RETENTION_DAYS: z.coerce.number().int().positive().default(30),
 
+  /**
+   * Keys for encrypting endpoint signing secrets at rest, as
+   * "id:base64,id:base64" (32-byte keys). The first is used for new writes;
+   * all of them can decrypt. Empty means secrets are stored in plaintext.
+   */
+  SECRETS_KEYS: z.string().default(''),
+
   /** Per-tenant event ingest rate (events per second). 0 turns limiting off. */
   RATE_LIMIT_PER_SEC: z.coerce.number().nonnegative().default(0),
   /** Bucket size: how many events a tenant may send at once after being idle. */
@@ -67,6 +75,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
     // printed in the README.
     throw new Error('ADMIN_TOKEN must be set to a unique secret when NODE_ENV=production');
   }
+  parseKeys(cfg.SECRETS_KEYS); // fail at startup, not on the first delivery
   if (cfg.LEASE_MS <= cfg.REQUEST_TIMEOUT_MS * 2) {
     // The lease must outlive the slowest possible attempt, or a healthy worker
     // would routinely lose its lease mid-request and the delivery would be sent twice.

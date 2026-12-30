@@ -5,6 +5,7 @@ import { requireScope } from '../auth.js';
 import { HttpError, notFound } from '../errors.js';
 import { assertAllowedUrl, UrlPolicyError } from '../../lib/ssrf.js';
 import { generateSecret } from '../../lib/signing.js';
+import { parseKeys, SecretBox } from '../../lib/secretbox.js';
 import { withTenant } from '../../db/pool.js';
 import { WAKE_CHANNEL } from '../../worker/worker.js';
 
@@ -39,6 +40,7 @@ export async function endpointRoutes(app: FastifyInstance, deps: AppDeps) {
     allowPrivate: deps.config.ALLOW_PRIVATE_TARGETS,
     allowInsecure: deps.config.ALLOW_INSECURE_URLS,
   };
+  const box = new SecretBox(parseKeys(deps.config.SECRETS_KEYS));
   const checkUrl = (url: string) => {
     try {
       return assertAllowedUrl(url, policy).toString();
@@ -57,7 +59,7 @@ export async function endpointRoutes(app: FastifyInstance, deps: AppDeps) {
       c.query(
         `INSERT INTO endpoints (tenant_id, url, description, event_types, secret)
          VALUES ($1, $2, $3, $4, $5) RETURNING ${PUBLIC_COLUMNS}`,
-        [auth.tenantId, url, body.description ?? null, body.event_types ?? null, secret],
+        [auth.tenantId, url, body.description ?? null, body.event_types ?? null, box.encrypt(secret, auth.tenantId)],
       ),
     );
     // The signing secret is returned on create and rotate only.
@@ -142,7 +144,7 @@ export async function endpointRoutes(app: FastifyInstance, deps: AppDeps) {
            previous_secret_expires_at = now() + make_interval(secs => $3::double precision * 3600),
            secret = $2, updated_at = now()
          WHERE id = $1 RETURNING ${PUBLIC_COLUMNS}`,
-        [id, secret, grace_hours],
+        [id, box.encrypt(secret, auth.tenantId), grace_hours],
       ),
     );
     if (!res.rows[0]) throw notFound('endpoint');
