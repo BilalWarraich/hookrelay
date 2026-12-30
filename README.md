@@ -257,7 +257,7 @@ JSON (pino) with API keys redacted.
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres npm test
 ```
 
-87 tests. Unit tests cover signing (including the spec's test vector), backoff,
+92 tests. Unit tests cover signing (including the spec's test vector), backoff,
 `Retry-After` parsing, the retry decision table, SSRF ranges and key handling.
 Integration tests run against a real Postgres (a fresh database per file) and a
 real local HTTP receiver:
@@ -266,6 +266,7 @@ real local HTTP receiver:
 - dead-lettering, single and bulk replay, 410 disabling and re-enabling, `Retry-After`
 - secret rotation with dual signatures, network errors, SSRF refusal at connect time
 - circuit breaker: opening, one probe while 5 others are deferred, backlog release, re-opening with longer cooldown, isolation from healthy endpoints
+- per-tenant fairness: a 200-delivery burst from one tenant doesn't starve another's 5, in-flight deliveries count against the cap, round robin by age
 - **4 concurrent workers deliver 300 events exactly once each**
 - **a "crashed" worker's lease is reclaimed and its late result is fenced off**
 - LISTEN/NOTIFY wake-up, RLS read and write isolation, no setting leaks across pooled connections
@@ -299,6 +300,7 @@ Environment variables (all optional, defaults in `src/config.ts`):
 | `ADMIN_TOKEN` | dev value | Bootstrap token for `/admin`. Required with `NODE_ENV=production`: the service won't start on the dev default |
 | `WORKER_CONCURRENCY` | 32 | In-flight requests per worker process |
 | `WORKER_POLL_MS` | 1000 | Fallback poll when no NOTIFY arrives |
+| `TENANT_MAX_IN_FLIGHT` | 0 (off) | Per-tenant cap on in-flight deliveries; also makes claims round robin across tenants |
 | `LEASE_MS` / `REQUEST_TIMEOUT_MS` | 60000 / 10000 | Lease must be > 2× timeout |
 | `MAX_ATTEMPTS` | 10 | Then the delivery is dead |
 | `BACKOFF_BASE_MS` / `BACKOFF_CAP_MS` | 5 s / 1 h | Full-jitter exponential |
@@ -317,9 +319,12 @@ Environment variables (all optional, defaults in `src/config.ts`):
   order, especially across retries. Per-endpoint FIFO would need a per-endpoint
   "one in flight" rule, which costs throughput; most webhook providers make the
   same choice and tell receivers to use the timestamp.
-- **Fairness is global, not per tenant.** The claim takes the oldest due work, so
-  one tenant with a huge burst delays others. A per-tenant concurrency cap or
-  weighted round robin is the next thing I would add.
+- **Per-tenant fairness is a soft cap.** With `TENANT_MAX_IN_FLIGHT` set, claims
+  are round robin across tenants and capped per tenant, but two workers claiming at
+  the same instant can each push a tenant up to one batch past its cap. Ranking also
+  scans all due rows, which is fine at this scale and would want a pre-limit (or a
+  per-tenant ready queue) at very large backlogs. With the cap off (the default),
+  the oldest due work always wins and a burst from one tenant delays the others.
 - **At-least-once, not exactly-once.** A worker that loses its lease mid-request
   may have already delivered; the receiver sees the message twice (the test asserts
   this). That is why `webhook-id` is stable.

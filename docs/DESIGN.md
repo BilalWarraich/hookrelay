@@ -113,6 +113,25 @@ delivery probes and the others go back to `pending` without spending an attempt.
 successful probe releases the backlog immediately; a failed one reopens the circuit
 with a doubled cooldown.
 
+## Per-tenant fairness
+
+By default the claim takes the oldest due work. That is simple and fast, but one
+tenant that publishes 100,000 events in a burst pushes every other tenant's
+deliveries to the back of the line.
+
+With `TENANT_MAX_IN_FLIGHT` set, the worker uses a second claim query. It counts
+each tenant's live leases, ranks due deliveries within each tenant by age with
+`row_number() OVER (PARTITION BY tenant_id …)`, keeps only the ranks that fit in
+the tenant's remaining room, and orders the batch by rank. The batch fills round
+robin: every tenant's oldest delivery, then every tenant's second oldest, and so on.
+
+I made it a soft cap on purpose. A hard cap needs a lock or a counter row per
+tenant that every claim must update, which turns the claim into a serialization
+point. As it is, two workers claiming at the same moment can each see the same
+in-flight count, so a tenant can go over by one batch per worker for a moment.
+That is acceptable for fairness, which is about not starving anyone, not about an
+exact quota.
+
 ## Security specific to webhooks
 
 - **SSRF.** Customers choose the URL, so without a guard they could make the service
@@ -140,7 +159,8 @@ with a doubled cooldown.
   `DROP PARTITION` instead of `DELETE`, shard tenants across databases, or keep
   Postgres for state and move the ready queue to Kafka keyed by endpoint, which also
   gives per-endpoint ordering.
-- Per-tenant fairness: concurrency caps or weighted round robin in the claim query.
+- Per-tenant fairness is in place as a soft cap (see below); at very large backlogs
+  the ranking step would move to per-tenant ready queues.
 
 ## Next for production
 
