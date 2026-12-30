@@ -34,6 +34,7 @@ customers, to servers you don't control, is not:
 | A customer points an endpoint at `169.254.169.254` | **SSRF guard** checked at create time *and* on the socket's DNS lookup (DNS rebinding) |
 | One tenant's bug reads another tenant's data | Postgres **row-level security**, so even a query with no `WHERE tenant_id` is safe |
 | Receivers need to know a request is genuine | **Standard Webhooks** HMAC signatures, replay window, zero-downtime secret rotation |
+| A database dump leaks every customer's signing secret | Secrets **encrypted at rest** (AES-256-GCM, key ids for rotation, bound to the tenant) |
 
 ## Architecture
 
@@ -125,6 +126,11 @@ docker compose logs -f receiver
 ```
 
 Grafana is at http://localhost:3001 (dashboard "hookrelay"), Prometheus at :9090.
+
+To encrypt endpoint secrets at rest, set `SECRETS_KEYS` (generate a key with
+`openssl rand -base64 32`), then run `npm run secrets:reencrypt` once to encrypt
+existing rows. To rotate, put a new key first in the list, run the command again,
+and drop the old key afterwards.
 
 Local development without Docker: `npm ci`, point `DATABASE_URL` at a Postgres 16,
 then `npm run dev:api` and `npm run dev:worker`. Migrations run on start.
@@ -257,7 +263,7 @@ JSON (pino) with API keys redacted.
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres npm test
 ```
 
-98 tests. Unit tests cover signing (including the spec's test vector), backoff,
+111 tests. Unit tests cover signing (including the spec's test vector), secret encryption, backoff,
 `Retry-After` parsing, the retry decision table, SSRF ranges and key handling.
 Integration tests run against a real Postgres (a fresh database per file) and a
 real local HTTP receiver:
@@ -265,6 +271,7 @@ real local HTTP receiver:
 - end-to-end signed delivery, event type filtering, retries with a stable `webhook-id`
 - dead-lettering, single and bulk replay, 410 disabling and re-enabling, `Retry-After`
 - secret rotation with dual signatures, network errors, SSRF refusal at connect time
+- secrets at rest: only ciphertext stored, deliveries still verify, re-encryption of plaintext and old-key rows, a worker with the wrong key fails the attempt without tripping the breaker
 - circuit breaker: opening, one probe while 5 others are deferred, backlog release, re-opening with longer cooldown, isolation from healthy endpoints
 - per-tenant fairness: a 200-delivery burst from one tenant doesn't starve another's 5, in-flight deliveries count against the cap, round robin by age
 - **4 concurrent workers deliver 300 events exactly once each**
@@ -309,6 +316,7 @@ Environment variables (all optional, defaults in `src/config.ts`):
 | `CIRCUIT_COOLDOWN_BASE_MS` / `_CAP_MS` | 30 s / 30 min | Doubles on each failed probe |
 | `ALLOW_PRIVATE_TARGETS` / `ALLOW_INSECURE_URLS` | false | Local development only |
 | `RETENTION_DAYS` | 30 | Settled events are pruned after this |
+| `SECRETS_KEYS` | empty (off) | `id:base64,…` 32-byte keys that encrypt endpoint secrets at rest; first one writes, all can read |
 | `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST` | 0 (off) / 100 | Per-tenant token bucket on `POST /v1/events`; 429 with `Retry-After` and `RateLimit-*` headers |
 
 ## Limits, honestly
@@ -336,8 +344,10 @@ Environment variables (all optional, defaults in `src/config.ts`):
   second per tenant; beyond that I would move the bucket to Redis or shard it.
 - **The queue-depth gauge uses `count(*)`**, which is fine at this scale but would
   become an estimate (`pg_class.reltuples` or a counter table) at large scale.
-- **Endpoint secrets are stored in plaintext columns.** They have to be (HMAC needs
-  the key), but production would encrypt them with a KMS-held key.
+- **Encryption keys come from the environment.** Endpoint secrets are encrypted at
+  rest with AES-256-GCM when `SECRETS_KEYS` is set, but the keys themselves are
+  plain environment variables. In production they would come from a KMS (envelope
+  encryption), and without `SECRETS_KEYS` secrets are stored in plaintext.
 
 ## Project layout
 

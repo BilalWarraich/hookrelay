@@ -163,6 +163,29 @@ with 20 concurrent requests relies on (exactly 5 get through with a burst of 5).
 - **Admin token.** The service refuses to start with `NODE_ENV=production` while the
   admin token is the development default.
 
+## Endpoint secrets at rest
+
+Signing secrets can't be hashed like API keys, because computing an HMAC needs the
+key itself. So with `SECRETS_KEYS` set they are encrypted with AES-256-GCM before
+they reach the database, stored as `enc:v1:<key id>:<iv | ciphertext | tag>`.
+
+- **Key ids** make rotation routine: the first key in the list encrypts, every key
+  in the list decrypts. `npm run secrets:reencrypt` moves all rows to the newest
+  key in batches with `SKIP LOCKED`, so it runs safely next to live traffic, and the
+  old key can be removed afterwards.
+- **The tenant id is authenticated data.** A ciphertext copied onto another
+  tenant's row fails authentication instead of quietly signing that tenant's
+  webhooks.
+- **Legacy plaintext still works**, so turning encryption on needs no downtime:
+  set the key, deploy, run the re-encryption command.
+- **A missing key is treated as our failure, not the receiver's.** The worker
+  records the attempt as failed so the delivery retries (and eventually goes dead
+  rather than looping), but it doesn't count towards the endpoint's circuit breaker.
+
+The keys themselves are environment variables here. In production I would use
+envelope encryption: a KMS holds the key-encryption key, and the service only keeps
+data keys in memory.
+
 ## Scaling
 
 - **10x:** more workers scale linearly until Postgres write IOPS is the limit. Tune
@@ -178,8 +201,7 @@ with 20 concurrent requests relies on (exactly 5 get through with a burst of 5).
 
 ## Next for production
 
-Encrypt endpoint secrets with a KMS key, add per-tenant ingest rate limits,
-OpenTelemetry tracing across ingest and delivery, a customer-facing portal for
+Move the encryption keys behind a KMS, add OpenTelemetry tracing across ingest and delivery, a customer-facing portal for
 delivery logs and replays, and alerts on dead-letter growth and circuit openings.
 
 ## Defaults
