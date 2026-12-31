@@ -8,6 +8,8 @@ import { generateSecret } from '../../lib/signing.js';
 import { parseKeys, SecretBox } from '../../lib/secretbox.js';
 import { withTenant } from '../../db/pool.js';
 import { WAKE_CHANNEL } from '../../worker/worker.js';
+import type pg from 'pg';
+import { isStrict } from './settings.js';
 
 const EventType = z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/, 'letters, digits and . _ : - only');
 const Uuid = z.string().uuid();
@@ -35,6 +37,17 @@ const Recover = z.object({ since: z.string().datetime() });
 const PUBLIC_COLUMNS = `id, url, description, event_types, enabled, disabled_reason, consecutive_failures,
   circuit_open_until, previous_secret_expires_at, created_at, updated_at`;
 
+/** In strict mode, endpoints may only subscribe to registered event types. */
+async function assertKnownTypes(c: pg.PoolClient, types: string[] | null | undefined): Promise<void> {
+  if (!types?.length || !(await isStrict(c))) return;
+  const r = await c.query<{ name: string }>('SELECT name FROM event_types WHERE name = ANY ($1)', [types]);
+  const known = new Set(r.rows.map((x) => x.name));
+  const missing = types.filter((t) => !known.has(t));
+  if (missing.length) {
+    throw new HttpError(422, 'unknown_event_type', `not registered event types: ${missing.join(', ')}`);
+  }
+}
+
 export async function endpointRoutes(app: FastifyInstance, deps: AppDeps) {
   const policy = {
     allowPrivate: deps.config.ALLOW_PRIVATE_TARGETS,
@@ -55,13 +68,14 @@ export async function endpointRoutes(app: FastifyInstance, deps: AppDeps) {
     const body = CreateEndpoint.parse(req.body);
     const url = checkUrl(body.url);
     const secret = body.secret ?? generateSecret();
-    const res = await withTenant(deps.pool, auth.tenantId, (c) =>
-      c.query(
+    const res = await withTenant(deps.pool, auth.tenantId, async (c) => {
+      await assertKnownTypes(c, body.event_types);
+      return c.query(
         `INSERT INTO endpoints (tenant_id, url, description, event_types, secret)
          VALUES ($1, $2, $3, $4, $5) RETURNING ${PUBLIC_COLUMNS}`,
         [auth.tenantId, url, body.description ?? null, body.event_types ?? null, box.encrypt(secret, auth.tenantId)],
-      ),
-    );
+      );
+    });
     // The signing secret is returned on create and rotate only.
     return reply.status(201).send({ ...res.rows[0], secret });
   });
@@ -110,6 +124,7 @@ export async function endpointRoutes(app: FastifyInstance, deps: AppDeps) {
     }
     if (sets.length === 0) throw new HttpError(400, 'invalid_request', 'nothing to update');
     const res = await withTenant(deps.pool, auth.tenantId, async (c) => {
+      await assertKnownTypes(c, body.event_types);
       const r = await c.query(
         `UPDATE endpoints SET ${sets.join(', ')}, updated_at = now() WHERE id = $1 RETURNING ${PUBLIC_COLUMNS}`,
         params,

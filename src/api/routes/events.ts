@@ -8,6 +8,7 @@ import { withTenant } from '../../db/pool.js';
 import { WAKE_CHANNEL } from '../../worker/worker.js';
 import { takeToken } from '../ratelimit.js';
 import { cachedValidator, describeErrors } from '../../lib/schemas.js';
+import { isStrict } from './settings.js';
 
 const CreateEvent = z.object({
   type: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/),
@@ -50,6 +51,9 @@ export async function eventRoutes(app: FastifyInstance, deps: AppDeps) {
         [body.type],
       );
       const type = known.rows[0];
+      if (!type && (await isStrict(c))) {
+        throw new HttpError(422, 'unknown_event_type', `${body.type} is not a registered event type`);
+      }
       if (type?.schema) {
         const validate = cachedValidator(`${auth.tenantId}:${body.type}:${type.updated_at.getTime()}`, type.schema);
         if (!validate(body.payload)) {
