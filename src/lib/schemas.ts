@@ -8,7 +8,14 @@ import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv';
  */
 const ajv = new Ajv({
   allErrors: true,
-  strict: true, // unknown keywords are a schema bug, not something to ignore
+  // Unknown keywords are a schema bug, so reject them. The other strict checks
+  // reject common, valid schemas (a "required" list without "properties", for
+  // example), so they stay off.
+  strictSchema: true,
+  strictNumbers: true,
+  strictTypes: false,
+  strictTuples: false,
+  strictRequired: false,
   // No loadSchema: remote $refs are never fetched, so a schema can't make the
   // API call out to the network.
 });
