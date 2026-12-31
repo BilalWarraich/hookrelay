@@ -10,6 +10,7 @@ import { keyRoutes } from './routes/keys.js';
 import { endpointRoutes } from './routes/endpoints.js';
 import { eventRoutes } from './routes/events.js';
 import { deliveryRoutes } from './routes/deliveries.js';
+import { eventTypeRoutes } from './routes/eventTypes.js';
 
 export interface AppDeps {
   pool: pg.Pool;
@@ -67,6 +68,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       await endpointRoutes(v1, deps);
       await eventRoutes(v1, deps);
       await deliveryRoutes(v1, deps);
+      await eventTypeRoutes(v1, deps);
     },
     { prefix: '/v1' },
   );
