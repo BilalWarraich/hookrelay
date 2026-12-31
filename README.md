@@ -34,6 +34,7 @@ customers, to servers you don't control, is not:
 | A customer points an endpoint at `169.254.169.254` | **SSRF guard** checked at create time *and* on the socket's DNS lookup (DNS rebinding) |
 | One tenant's bug reads another tenant's data | Postgres **row-level security**, so even a query with no `WHERE tenant_id` is safe |
 | Receivers need to know a request is genuine | **Standard Webhooks** HMAC signatures, replay window, zero-downtime secret rotation |
+| A producer sends a malformed payload to every customer | **Event type catalog** with JSON Schema validation on ingest, 422 with the exact issues |
 | A database dump leaks every customer's signing secret | Secrets **encrypted at rest** (AES-256-GCM, key ids for rotation, bound to the tenant) |
 
 ## Architecture
@@ -150,6 +151,8 @@ All `/v1` routes take `Authorization: Bearer hr_<id>_<secret>`.
 | `POST` | `/v1/endpoints/:id/recover` | `deliveries:write` | Requeue all dead deliveries `since` a time |
 | `POST` | `/v1/events` | `events:write` | Ingest; `Idempotency-Key` header supported; per-tenant rate limit when enabled |
 | `GET` | `/v1/events/:id` | `events:read` | Event with its deliveries |
+| `PUT` `GET` `DELETE` | `/v1/event-types[/:name]` | `endpoints:write` / `events:read` | Register a type with an optional JSON Schema; payloads are validated on ingest |
+| `GET` `PUT` | `/v1/settings` | `events:read` / `keys:write` | `strict_event_types`: accept only registered types for events and subscriptions |
 | `GET` | `/v1/deliveries` | `deliveries:read` | Filter by `status`, `endpoint_id`, `event_id`; keyset `cursor` pagination |
 | `GET` | `/v1/deliveries/:id` | `deliveries:read` | Delivery with its full attempt log |
 | `POST` | `/v1/deliveries/:id/retry` | `deliveries:write` | Replay a dead delivery |
@@ -263,7 +266,7 @@ JSON (pino) with API keys redacted.
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres npm test
 ```
 
-111 tests. Unit tests cover signing (including the spec's test vector), secret encryption, backoff,
+120 tests. Unit tests cover signing (including the spec's test vector), secret encryption, backoff,
 `Retry-After` parsing, the retry decision table, SSRF ranges and key handling.
 Integration tests run against a real Postgres (a fresh database per file) and a
 real local HTTP receiver:
@@ -278,6 +281,7 @@ real local HTTP receiver:
 - **a "crashed" worker's lease is reclaimed and its late result is fenced off**
 - LISTEN/NOTIFY wake-up, RLS read and write isolation, no setting leaks across pooled connections
 - RBAC scopes, no privilege escalation when minting keys, revocation, 20 concurrent idempotent requests
+- event types: catalog CRUD, invalid schemas refused, payload validation with issue paths, no event or deliveries for a rejected payload, edited schemas picked up at once, strict mode for events and subscriptions
 - rate limiting: burst then 429 with `Retry-After`, refill capped at the burst, tenants independent, exact under 20 concurrent requests
 
 CI runs typecheck, build, the test suite against Postgres 16, a benchmark smoke
@@ -344,6 +348,10 @@ Environment variables (all optional, defaults in `src/config.ts`):
   second per tenant; beyond that I would move the bucket to Redis or shard it.
 - **The queue-depth gauge uses `count(*)`**, which is fine at this scale but would
   become an estimate (`pg_class.reltuples` or a counter table) at large scale.
+- **Schema validation trusts the tenant's own schemas.** Remote `$ref`s are never
+  fetched and schemas are capped at 64 KB, but a tenant could still register a slow
+  regular expression in a `pattern`, which runs on its own ingest path. A regex
+  engine with linear-time guarantees (RE2) would close that.
 - **Encryption keys come from the environment.** Endpoint secrets are encrypted at
   rest with AES-256-GCM when `SECRETS_KEYS` is set, but the keys themselves are
   plain environment variables. In production they would come from a KMS (envelope

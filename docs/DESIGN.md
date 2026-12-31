@@ -146,6 +146,29 @@ without adding Redis, and it uses the database clock like everything else. The
 cost is that one tenant's requests serialize on that tenant's row, which a test
 with 20 concurrent requests relies on (exactly 5 get through with a burst of 5).
 
+## Event type catalog and payload validation
+
+A webhook service multiplies a producer's mistakes: one malformed event goes to
+every subscribed customer, and each of them breaks in its own way. So tenants can
+register their event types (`PUT /v1/event-types/:name`), optionally with a JSON
+Schema. On ingest, a payload for a registered type is validated with ajv before
+anything is written, and a mismatch is a 422 that lists each failing path, so the
+bad event never exists and never fans out.
+
+- Schemas are compiled when they are saved, so an invalid schema is refused up
+  front rather than failing on the first event. Unknown keywords are refused too;
+  they are almost always typos that would silently validate nothing.
+- Compiled validators are cached by tenant, type and the row's `updated_at`. An
+  edited schema has a new version, so every API replica picks it up on its next
+  event with no cache invalidation messages.
+- Remote `$ref`s are never fetched, and schemas are capped at 64 KB.
+- **Strict mode** (`PUT /v1/settings {"strict_event_types": true}`) makes the
+  catalog the contract: unregistered types are refused on ingest, and endpoints can
+  only subscribe to registered types, which catches a typo like `invoce.paid` that
+  would otherwise just never match anything. It is off by default, so a new tenant
+  can start sending before writing schemas.
+- The catalog and settings tables have the same row-level security as the rest.
+
 ## Security specific to webhooks
 
 - **SSRF.** Customers choose the URL, so without a guard they could make the service
