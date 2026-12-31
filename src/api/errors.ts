@@ -3,6 +3,8 @@ export class HttpError extends Error {
     readonly statusCode: number,
     readonly code: string,
     message: string,
+    /** Extra fields merged into the error body, e.g. validation issues. */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }

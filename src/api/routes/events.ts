@@ -7,6 +7,7 @@ import { HttpError, notFound } from '../errors.js';
 import { withTenant } from '../../db/pool.js';
 import { WAKE_CHANNEL } from '../../worker/worker.js';
 import { takeToken } from '../ratelimit.js';
+import { cachedValidator, describeErrors } from '../../lib/schemas.js';
 
 const CreateEvent = z.object({
   type: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/),
@@ -43,6 +44,21 @@ export async function eventRoutes(app: FastifyInstance, deps: AppDeps) {
     const requestHash = createHash('sha256').update(JSON.stringify(body)).digest();
 
     const out = await withTenant(deps.pool, auth.tenantId, async (c) => {
+      // Payloads for a registered type must match its schema, if it has one.
+      const known = await c.query<{ schema: object | null; updated_at: Date }>(
+        'SELECT schema, updated_at FROM event_types WHERE name = $1',
+        [body.type],
+      );
+      const type = known.rows[0];
+      if (type?.schema) {
+        const validate = cachedValidator(`${auth.tenantId}:${body.type}:${type.updated_at.getTime()}`, type.schema);
+        if (!validate(body.payload)) {
+          throw new HttpError(422, 'payload_invalid', `payload does not match the schema for ${body.type}`, {
+            issues: describeErrors(validate.errors),
+          });
+        }
+      }
+
       const ins = await c.query<{ id: string; created_at: Date }>(
         `INSERT INTO events (tenant_id, event_type, payload, idempotency_key, request_hash)
          VALUES ($1, $2, $3, $4, $5)
