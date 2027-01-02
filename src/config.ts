@@ -56,6 +56,13 @@ const schema = z.object({
    */
   SECRETS_KEYS: z.string().default(''),
 
+  /**
+   * Send a W3C traceparent header to receivers, so a customer who also uses
+   * tracing can join their handling of the webhook to our delivery span. Off by
+   * default: it reveals trace ids to third parties.
+   */
+  OUTBOUND_TRACEPARENT: bool.default(false),
+
   /** Per-tenant event ingest rate (events per second). 0 turns limiting off. */
   RATE_LIMIT_PER_SEC: z.coerce.number().nonnegative().default(0),
   /** Bucket size: how many events a tenant may send at once after being idle. */

@@ -9,7 +9,7 @@ import { signHeaders } from '../lib/signing.js';
 import { parseKeys, SecretBox } from '../lib/secretbox.js';
 import { tx } from '../db/pool.js';
 import { SpanKind, context, type Span } from '@opentelemetry/api';
-import { fromTraceparent, inSpan } from '../tracing.js';
+import { fromTraceparent, inSpan, toTraceparent } from '../tracing.js';
 
 export const WAKE_CHANNEL = 'hookrelay_wake';
 
@@ -354,10 +354,15 @@ export class Worker {
       const headers = signHeaders(secrets, `msg_${row.event_id}`, Math.floor(Date.now() / 1000), body);
 
       const startedAt = new Date();
+      const traceparent = this.cfg.OUTBOUND_TRACEPARENT ? toTraceparent() : null;
       const { result, durationMs, snippet } = await this.dispatcher.send({
         url: row.url,
         body,
-        headers: { ...headers, 'hookrelay-attempt': String(row.attempts) },
+        headers: {
+          ...headers,
+          'hookrelay-attempt': String(row.attempts),
+          ...(traceparent ? { traceparent } : {}),
+        },
       });
       this.metrics.attemptDuration.observe(durationMs / 1000);
 
