@@ -9,6 +9,8 @@ import { WAKE_CHANNEL } from '../../worker/worker.js';
 import { takeToken } from '../ratelimit.js';
 import { cachedValidator, describeErrors } from '../../lib/schemas.js';
 import { isStrict } from './settings.js';
+import { SpanKind } from '@opentelemetry/api';
+import { fromTraceparent, inSpan, toTraceparent } from '../../tracing.js';
 
 const CreateEvent = z.object({
   type: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/),
@@ -24,7 +26,12 @@ export async function eventRoutes(app: FastifyInstance, deps: AppDeps) {
    * transactional too: workers are woken only after the commit.
    */
   app.post('/events', async (req, reply) => {
+    // A producer that sends a traceparent header gets its own trace continued.
+    const incoming = req.headers.traceparent;
+    const parent = fromTraceparent(Array.isArray(incoming) ? incoming[0] : incoming);
+    return inSpan('hookrelay.ingest', { kind: SpanKind.SERVER }, parent, async (span) => {
     const auth = requireScope(req, 'events:write');
+    span.setAttribute('hookrelay.tenant_id', auth.tenantId);
     const { RATE_LIMIT_PER_SEC: rate, RATE_LIMIT_BURST: burst } = deps.config;
     if (rate > 0) {
       const rl = await takeToken(deps.pool, auth.tenantId, rate, burst);
@@ -40,6 +47,7 @@ export async function eventRoutes(app: FastifyInstance, deps: AppDeps) {
       }
     }
     const body = CreateEvent.parse(req.body);
+    span.setAttribute('hookrelay.event_type', body.type);
     const rawKey = req.headers['idempotency-key'];
     const key = rawKey === undefined ? null : IdempotencyKey.parse(Array.isArray(rawKey) ? rawKey[0] : rawKey);
     const requestHash = createHash('sha256').update(JSON.stringify(body)).digest();
@@ -64,11 +72,11 @@ export async function eventRoutes(app: FastifyInstance, deps: AppDeps) {
       }
 
       const ins = await c.query<{ id: string; created_at: Date }>(
-        `INSERT INTO events (tenant_id, event_type, payload, idempotency_key, request_hash)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO events (tenant_id, event_type, payload, idempotency_key, request_hash, trace_context)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
          RETURNING id, created_at`,
-        [auth.tenantId, body.type, body.payload, key, requestHash],
+        [auth.tenantId, body.type, body.payload, key, requestHash, toTraceparent()],
       );
       const created = ins.rows[0];
       if (!created) {
@@ -98,10 +106,16 @@ export async function eventRoutes(app: FastifyInstance, deps: AppDeps) {
 
     deps.metrics.eventsIngested.inc({ result: out.replay ? 'idempotent_replay' : 'created' });
     if (!out.replay) deps.metrics.deliveriesFannedOut.inc(out.deliveries);
+    span.setAttributes({
+      'hookrelay.event_id': out.id,
+      'hookrelay.deliveries': out.deliveries,
+      'hookrelay.idempotent_replay': out.replay,
+    });
     return reply
       .status(out.replay ? 200 : 202)
       .header('idempotent-replayed', String(out.replay))
       .send({ id: out.id, type: body.type, created_at: out.created_at, deliveries: out.deliveries });
+    });
   });
 
   app.get<{ Params: { id: string } }>('/events/:id', async (req) => {
