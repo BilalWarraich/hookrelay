@@ -254,7 +254,16 @@ worker machines cannot make a delivery fire early or a lease look expired.
 
 ## Observability
 
-Prometheus metrics from the API (`/metrics`) and each worker (`:9464/metrics`):
+**Tracing.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and optionally `OTEL_SERVICE_NAME`)
+and both processes export OpenTelemetry traces over OTLP/HTTP. One trace covers an
+event's whole life: the `hookrelay.ingest` span (which continues the producer's own
+trace if it sent a `traceparent` header), then one `hookrelay.deliver` child span
+per attempt, with status code, outcome and attempt number, even when the attempt
+runs minutes later on another worker. The ingest span's context is stored on the
+event row to make that possible. `OUTBOUND_TRACEPARENT=true` also sends
+`traceparent` to receivers, so a customer's own tracing can join in.
+
+**Metrics.** Prometheus metrics from the API (`/metrics`) and each worker (`:9464/metrics`):
 attempts by outcome, attempt latency, ingest-to-success latency, queue depth by
 status, circuit openings, deferred deliveries, stale-lease completions, in-flight
 count, rate-limited requests. The provisioned Grafana dashboard plots all of them. Logs are structured
@@ -266,7 +275,7 @@ JSON (pino) with API keys redacted.
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres npm test
 ```
 
-120 tests. Unit tests cover signing (including the spec's test vector), secret encryption, backoff,
+127 tests. Unit tests cover signing (including the spec's test vector), secret encryption, backoff,
 `Retry-After` parsing, the retry decision table, SSRF ranges and key handling.
 Integration tests run against a real Postgres (a fresh database per file) and a
 real local HTTP receiver:
@@ -282,6 +291,7 @@ real local HTTP receiver:
 - LISTEN/NOTIFY wake-up, RLS read and write isolation, no setting leaks across pooled connections
 - RBAC scopes, no privilege escalation when minting keys, revocation, 20 concurrent idempotent requests
 - event types: catalog CRUD, invalid schemas refused, payload validation with issue paths, no event or deliveries for a rejected payload, edited schemas picked up at once, strict mode for events and subscriptions
+- tracing: ingest and every attempt in one trace, a producer's `traceparent` continued, errors recorded, outbound `traceparent` only when turned on
 - rate limiting: burst then 429 with `Retry-After`, refill capped at the burst, tenants independent, exact under 20 concurrent requests
 
 CI runs typecheck, build, the test suite against Postgres 16, a benchmark smoke
@@ -321,6 +331,8 @@ Environment variables (all optional, defaults in `src/config.ts`):
 | `ALLOW_PRIVATE_TARGETS` / `ALLOW_INSECURE_URLS` | false | Local development only |
 | `RETENTION_DAYS` | 30 | Settled events are pruned after this |
 | `SECRETS_KEYS` | empty (off) | `id:base64,…` 32-byte keys that encrypt endpoint secrets at rest; first one writes, all can read |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (off) | Standard OpenTelemetry variable; turns on trace export |
+| `OUTBOUND_TRACEPARENT` | false | Send `traceparent` to receivers (exposes trace ids to them) |
 | `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST` | 0 (off) / 100 | Per-tenant token bucket on `POST /v1/events`; 429 with `Retry-After` and `RateLimit-*` headers |
 
 ## Limits, honestly

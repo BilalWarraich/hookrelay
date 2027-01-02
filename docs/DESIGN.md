@@ -169,6 +169,30 @@ bad event never exists and never fans out.
   can start sending before writing schemas.
 - The catalog and settings tables have the same row-level security as the rest.
 
+## Tracing across the queue
+
+The hard part of tracing a queue is that the work happens later and somewhere
+else. When an event is ingested, the `hookrelay.ingest` span's W3C traceparent is
+stored on the event row. Each delivery attempt, whichever worker picks it up and
+however much later, starts its `hookrelay.deliver` span with that context as the
+parent. So one trace shows the event arriving, the fan-out, and every attempt with
+its status code and outcome (`succeed`, `retry`, `dead`, `deferred`,
+`stale_lease`), which is exactly what you want when a customer asks "why did my
+webhook arrive 20 minutes late?".
+
+- If the producer sends a `traceparent`, ingest continues that trace, so the
+  producer's request and our deliveries line up end to end.
+- Claim queries get their own root spans. One claim serves many traces, so making
+  it the parent of each delivery would be misleading.
+- Trace ids are sent to receivers only with `OUTBOUND_TRACEPARENT=true`, because
+  they are internal identifiers going to third parties.
+- With no OTLP endpoint configured nothing is registered and the API calls are
+  no-ops. Tests register an in-memory exporter and assert the span tree.
+
+A trace that runs for hours (a delivery retried over a long outage) is unusual
+for tracing backends, and some would show it awkwardly; span links instead of
+parent-child would be the alternative if that became a problem.
+
 ## Security specific to webhooks
 
 - **SSRF.** Customers choose the URL, so without a guard they could make the service
@@ -224,8 +248,8 @@ data keys in memory.
 
 ## Next for production
 
-Move the encryption keys behind a KMS, add OpenTelemetry tracing across ingest and delivery, a customer-facing portal for
-delivery logs and replays, and alerts on dead-letter growth and circuit openings.
+Move the encryption keys behind a KMS, add a customer-facing portal for delivery
+logs and replays, and alerts on dead-letter growth and circuit openings.
 
 ## Defaults
 
