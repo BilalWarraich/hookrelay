@@ -6,8 +6,10 @@ import { Metrics } from './metrics.js';
 import { createLogger } from './logger.js';
 import { Worker } from './worker/worker.js';
 import { MIGRATIONS_DIR } from './paths.js';
+import { startTracing } from './tracing.js';
 
 const config = loadConfig();
+const tracing = startTracing('hookrelay-worker');
 const log = createLogger(config.LOG_LEVEL);
 // +2: one connection for LISTEN, one spare for the probes/samplers.
 const pool = createPool(config.DATABASE_URL, Math.min(config.WORKER_CONCURRENCY, 30) + 2);
@@ -37,6 +39,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     await worker.stop();
     metricsServer.close();
     await pool.end();
+    await tracing?.shutdown(); // flush spans still buffered
     process.exit(0);
   });
 }

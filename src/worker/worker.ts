@@ -8,6 +8,8 @@ import { decide, isEndpointFailure, type AttemptResult, type Decision, type Retr
 import { signHeaders } from '../lib/signing.js';
 import { parseKeys, SecretBox } from '../lib/secretbox.js';
 import { tx } from '../db/pool.js';
+import { SpanKind, context, type Span } from '@opentelemetry/api';
+import { fromTraceparent, inSpan } from '../tracing.js';
 
 export const WAKE_CHANNEL = 'hookrelay_wake';
 
@@ -21,6 +23,7 @@ interface Claimed {
   event_type: string;
   payload: string;
   event_created_at: Date;
+  trace_context: string | null;
   url: string;
   secret: string;
   previous_secret: string | null;
@@ -46,7 +49,7 @@ SET status = 'delivering',
 FROM due, events ev, endpoints e
 WHERE d.id = due.id AND ev.id = d.event_id AND e.id = d.endpoint_id
 RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempts, d.lease_token,
-          ev.event_type, ev.payload::text AS payload, ev.created_at AS event_created_at,
+          ev.event_type, ev.payload::text AS payload, ev.created_at AS event_created_at, ev.trace_context,
           e.url, e.secret, e.previous_secret,
           COALESCE(e.previous_secret_expires_at > now(), false) AS previous_valid,
           e.consecutive_failures`;
@@ -157,6 +160,15 @@ export class Worker {
 
   async claim(limit: number): Promise<Claimed[]> {
     if (limit <= 0) return [];
+    // Claims are their own root spans: one claim serves many traces.
+    return inSpan('hookrelay.claim', { kind: SpanKind.INTERNAL }, context.active(), async (span) => {
+      const rows = await this.claimRows(limit);
+      span.setAttributes({ 'hookrelay.claim.limit': limit, 'hookrelay.claim.claimed': rows.length });
+      return rows;
+    });
+  }
+
+  private async claimRows(limit: number): Promise<Claimed[]> {
     const cap = this.cfg.TENANT_MAX_IN_FLIGHT;
     const res =
       cap > 0
@@ -279,7 +291,27 @@ export class Worker {
     await this.dispatcher.close();
   }
 
+  /**
+   * One attempt, traced as a child of the ingest span so a single trace shows
+   * the event arriving, fanning out and every delivery attempt.
+   */
   async process(row: Claimed): Promise<void> {
+    const parent = fromTraceparent(row.trace_context);
+    const attrs = {
+      'hookrelay.tenant_id': row.tenant_id,
+      'hookrelay.event_id': row.event_id,
+      'hookrelay.event_type': row.event_type,
+      'hookrelay.delivery_id': row.id,
+      'hookrelay.endpoint_id': row.endpoint_id,
+      'hookrelay.attempt': row.attempts,
+      'server.address': safeHost(row.url),
+    };
+    await inSpan('hookrelay.deliver', { kind: SpanKind.CLIENT, attributes: attrs }, parent, (span) =>
+      this.processInSpan(row, span),
+    );
+  }
+
+  private async processInSpan(row: Claimed, span: Span): Promise<void> {
     try {
       if (row.consecutive_failures >= this.cfg.CIRCUIT_FAILURE_THRESHOLD) {
         // Half-open: exactly one delivery may probe a tripped endpoint. The
@@ -290,7 +322,10 @@ export class Worker {
            RETURNING id`,
           [row.endpoint_id, this.cfg.CIRCUIT_PROBE_MS],
         );
-        if (probe.rowCount === 0) return this.defer(row);
+        if (probe.rowCount === 0) {
+          span.setAttribute('hookrelay.outcome', 'deferred');
+          return this.defer(row);
+        }
       }
 
       const body = `{"type":${JSON.stringify(row.event_type)},"timestamp":${JSON.stringify(
@@ -313,6 +348,7 @@ export class Worker {
           this.metrics.attempts.inc({ outcome: decision.action === 'dead' ? 'dead' : 'retry' });
         }
         this.log.error({ delivery: row.id, err }, 'cannot decrypt endpoint secret');
+        span.setAttributes({ 'hookrelay.outcome': decision.action, 'error.type': 'secret_decrypt' });
         return;
       }
       const headers = signHeaders(secrets, `msg_${row.event_id}`, Math.floor(Date.now() / 1000), body);
@@ -326,7 +362,10 @@ export class Worker {
       this.metrics.attemptDuration.observe(durationMs / 1000);
 
       const decision = decide(result, row.attempts, this.policy);
+      if (result.kind === 'response') span.setAttribute('http.response.status_code', result.status);
+      else span.setAttribute('error.type', result.message.split(':')[0] ?? 'error');
       const committed = await this.complete(row, result, decision, startedAt, durationMs, snippet);
+      span.setAttribute('hookrelay.outcome', committed ? decision.action : 'stale_lease');
       if (!committed) return;
 
       this.metrics.attempts.inc({ outcome: decision.action === 'disable_endpoint' ? 'endpoint_disabled' : decision.action });
@@ -336,6 +375,7 @@ export class Worker {
       this.log.debug({ delivery: row.id, attempt: row.attempts, decision: decision.action }, 'attempt finished');
     } catch (err) {
       // Leave the lease in place: the delivery is retried when it expires.
+      span.recordException(err as Error);
       this.log.error({ err, delivery: row.id }, 'processing failed');
     }
   }
@@ -481,5 +521,13 @@ export class Worker {
       [this.cfg.RETENTION_DAYS],
     );
     return res.rowCount ?? 0;
+  }
+}
+
+function safeHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'invalid';
   }
 }
